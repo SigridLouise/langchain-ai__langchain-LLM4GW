@@ -1,0 +1,103 @@
+# CodSpeed performance benchmarks.
+#
+# Runs benchmarks on changed packages and uploads results to CodSpeed.
+# Separated from the main CI workflow so that push-to-master baseline runs
+# are never cancelled by subsequent merges (cancel-in-progress is only
+# enabled for pull_request events).
+
+name: "⚡ CodSpeed"
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# On PRs, cancel stale runs when new commits are pushed.
+# On push-to-master, never cancel — these runs populate CodSpeed baselines.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  UV_FROZEN: "true"
+  UV_NO_SYNC: "true"
+
+jobs:
+  build:
+    name: Determine benchmark scope
+    if: ${{ github.repository_owner == 'SigridLouise' && (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'codspeed-ignore')) }}
+    runs-on: ubuntu-latest
+    outputs:
+      codspeed: ${{ steps.set-matrix.outputs.codspeed }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: true
+
+      - name: Install change-analysis dependencies
+        run: uv sync --group test
+
+      - name: Get changed files
+        id: changed-files
+        uses: tj-actions/changed-files@24d32ffd492484c1d75e0c0b894501ddb9d30d62
+        with:
+          json: true
+          fetch_depth: 0
+          use_rest_api: false
+
+      - name: Determine CodSpeed matrix
+        id: set-matrix
+        env:
+          CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
+        run: |
+          codspeed="$(uv run --no-sync python .github/scripts/codspeed.py)"
+          echo "codspeed=${codspeed}" >> "$GITHUB_OUTPUT"
+
+  benchmarks:
+    name: Run and submit performance benchmarks
+    needs: build
+    if: ${{ needs.build.result == 'success' && needs.build.outputs.codspeed != '[]' }}
+    runs-on: codspeed-macro
+    strategy:
+      fail-fast: false
+      matrix:
+        codspeed: ${{ fromJSON(needs.build.outputs.codspeed) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: true
+
+      - name: Install package test dependencies
+        working-directory: ${{ matrix.codspeed.package }}
+        run: uv sync --group test
+
+      - name: Run and submit CodSpeed benchmarks
+        uses: CodSpeedHQ/action@f22792bfac16f3e14eb9fbea76f4a48e9cc22b93
+        with:
+          run: uv run --no-sync --group test pytest --codspeed
+          mode: ${{ matrix.codspeed.mode }}
+          token: ${{ secrets.CODSPEED_TOKEN }}
+          working-directory: ${{ matrix.codspeed.package }}

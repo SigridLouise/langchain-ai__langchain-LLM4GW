@@ -1,0 +1,100 @@
+# See `.github/scripts/check_extras_sync.py` for the rationale.
+
+name: "🔍 Check Extras Sync"
+
+on:
+  pull_request:
+    paths:
+      - "libs/**/pyproject.toml"
+      - ".github/scripts/check_extras_sync.py"
+      - ".github/workflows/check_extras_sync.yml"
+  push:
+    branches: [master]
+    paths:
+      - "libs/**/pyproject.toml"
+      - ".github/scripts/check_extras_sync.py"
+      - ".github/workflows/check_extras_sync.yml"
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-extras-sync:
+    name: Check Dependency Declaration Sync
+    if: github.repository_owner == 'SigridLouise'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: true
+
+      - name: Check extras synchronization
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          files="$(mktemp)"
+          trap 'rm -f "$files"' EXIT
+
+          if ! find libs \
+            \( -type d \( \
+                 -name node_modules \
+                 -o -name .venv \
+                 -o -name venv \
+                 -o -name env \
+                 -o -name build \
+                 -o -name dist \
+                 -o -name .tox \
+               \) -prune \) -o \
+            \( -type f -name pyproject.toml -print0 \) \
+            | sort -z > "$files"; then
+            echo "::error::Failed to discover package configuration files under libs/."
+            exit 1
+          fi
+
+          mapfile -d '' pyprojects < "$files"
+
+          if (( ${#pyprojects[@]} == 0 )); then
+            echo "::error::No package configuration files (pyproject.toml) found under libs/."
+            exit 1
+          fi
+
+          failed=0
+          declare -a failed_files=()
+
+          for pyproject in "${pyprojects[@]}"; do
+            echo "::group::Checking ${pyproject}"
+
+            if uv run --no-project python .github/scripts/check_extras_sync.py "${pyproject}"; then
+              echo "Passed: ${pyproject}"
+            else
+              echo "::error file=${pyproject}::Dependency extras are out of sync in ${pyproject}."
+              failed=$((failed + 1))
+              failed_files+=("${pyproject}")
+            fi
+
+            echo "::endgroup::"
+          done
+
+          if (( failed > 0 )); then
+            echo "::error::${failed} package configuration file(s) failed the extras sync check."
+            printf 'Failed configuration files:\n'
+            printf '  - %s\n' "${failed_files[@]}"
+            exit 1
+          fi
+
+          echo "All ${#pyprojects[@]} package configuration file(s) passed the extras sync check."
